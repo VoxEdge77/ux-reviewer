@@ -1,0 +1,14 @@
+# секреты: любой .env, кроме шаблона
+.env
+.env.*
+!.env.example
+# виртуальное окружение и кэш Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+# логи и фронтенд (зависимости и сборка)
+logs/
+node_modules/
+dist/
