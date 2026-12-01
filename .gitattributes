@@ -1,0 +1,2 @@
+# все текстовые файлы — с окончаниями LF (как в Linux и Docker)
+* text=auto eol=lf
