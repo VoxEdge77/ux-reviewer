@@ -220,7 +220,25 @@ class CheckEvidenceTest(unittest.TestCase):
         self.assertEqual(self.status("fact", "h1_count"), "противоречит фактам")
 
     def test_fact_without_rule(self) -> None:
-        self.assertEqual(self.status("fact", "links_count"), "подтверждено")
+        # Справочный факт проблему не доказывает.
+        for name in ("links_count", "images_total", "headings"):
+            with self.subTest(name=name):
+                self.assertEqual(self.status("fact", name), "справочно")
+
+    def test_quote_edge_punctuation(self) -> None:
+        sources = ["Resources for Developers, by Developers\nНовости"]
+        for quote in (
+            "Resources for Developers, by Developers.",
+            "«Resources for Developers, by Developers»!",
+            '"Resources for Developers, by Developers…"',
+            " ...Resources for Developers, by Developers?: ",
+        ):
+            with self.subTest(quote=quote):
+                self.assertTrue(quote_found(quote, sources))
+        # Знаки внутри цитаты по-прежнему учитываются.
+        self.assertFalse(quote_found("Resources for Developers by", sources))
+        # Одни знаки препинания — не цитата.
+        self.assertFalse(quote_found("«...»", sources))
 
     def test_fact_missing_name(self) -> None:
         self.assertEqual(self.status("fact", None), "не найдено")
@@ -265,6 +283,20 @@ class RunTest(unittest.TestCase):
         self.assertIn("Доказательство (противоречит фактам): "
                       "факт inputs_without_label = 0", text)
         self.assertIn("Доказательство (не найдено): цитата «Мы работаем", text)
+
+    def test_reference_status_in_log_and_report(self) -> None:
+        with self.assertLogs("agent", level="INFO") as logs:
+            report, _ = self.run_agent(
+                [("quote", "Чайная.")] * 2 + [("fact", "links_count")] * 3
+            )
+        self.assertEqual(
+            [r.evidence_status for r in report.recommendations],
+            ["подтверждено"] * 2 + ["справочно"] * 3,
+        )
+        self.assertIn("подтверждено=2 не_найдено=0 противоречит=0 справочно=3",
+                      "\n".join(logs.output))
+        self.assertIn("Доказательство (справочно): факт links_count = 0",
+                      format_report(report))
 
     def test_few_quotes_warning(self) -> None:
         with self.assertLogs("agent", level="WARNING") as logs:

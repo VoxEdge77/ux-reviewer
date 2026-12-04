@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import MagicMock
 
 import requests
+from urllib3.exceptions import MaxRetryError, ProtocolError
 
 from page_fetcher import (
     MAX_BYTES,
@@ -229,6 +230,54 @@ class FetchPageTest(unittest.TestCase):
                 session.get.side_effect = exc
                 with self.assertRaises(PageUnavailableError):
                     self.fetch("https://example.com/", session)
+
+    def test_root_cause_logged(self) -> None:
+        # Цепочка как у requests: ConnectionError -> MaxRetryError ->
+        # ProtocolError -> ConnectionResetError.
+        reset = ConnectionResetError(10054, "Connection was reset")
+        error = requests.ConnectionError(
+            MaxRetryError(
+                pool=None,  # type: ignore[arg-type]
+                url="/",
+                reason=ProtocolError("Connection aborted.", reset),
+            )
+        )
+        session = MagicMock(spec=requests.Session)
+        session.get.side_effect = error
+
+        with self.assertLogs("page_fetcher", level="WARNING") as logs:
+            with self.assertRaises(PageUnavailableError) as ctx:
+                self.fetch("https://example.com/path?token=abc", session)
+
+        # Пользователю — прежнее короткое сообщение.
+        self.assertEqual(
+            str(ctx.exception),
+            "Сайт недоступен: ошибка соединения (ConnectionError).",
+        )
+        record = "\n".join(logs.output)
+        self.assertIn("ошибка=ConnectionError", record)
+        self.assertIn("причина=ConnectionResetError:", record)
+        self.assertIn("Connection was reset", record)
+        self.assertIn("url=https://example.com/path ", record)
+        # query в лог не попадает.
+        self.assertNotIn("token", record)
+
+    def test_cause_truncated(self) -> None:
+        session = MagicMock(spec=requests.Session)
+        session.get.side_effect = requests.ConnectionError("x" * 500)
+        with self.assertLogs("page_fetcher", level="WARNING") as logs:
+            with self.assertRaises(PageUnavailableError):
+                self.fetch("https://example.com/", session)
+        reason = logs.output[0].split("причина=", 1)[1]
+        self.assertEqual(len(reason), 200)
+
+    def test_dns_cause_logged(self) -> None:
+        with self.assertLogs("page_fetcher", level="WARNING") as logs:
+            with self.assertRaises(PageUnavailableError):
+                check_url("https://no-such-host.invalid/", fake_resolver)
+        record = "\n".join(logs.output)
+        self.assertIn("этап=DNS", record)
+        self.assertIn("причина=gaierror: not found", record)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ PostgreSQL и к портам сервера, кроме 80/443 в интерн�
 from __future__ import annotations
 
 import ipaddress
+import logging
 import socket
 import ssl
 import time
@@ -39,7 +40,14 @@ import requests
 import truststore
 from requests.adapters import HTTPAdapter
 
+# Логгер модуля: настройку вывода делает вызывающий код.
+logger = logging.getLogger(__name__)
+
 # --- Константы -------------------------------------------------------------
+# Сколько символов причины сетевой ошибки писать в лог.
+CAUSE_LIMIT = 200
+# Глубина поиска исходной причины в цепочке исключений.
+CAUSE_DEPTH = 6
 ALLOWED_SCHEMES = frozenset({"http", "https"})
 # Только стандартные веб-порты: http://<IP сервера>:5678 попал бы в n8n.
 ALLOWED_PORTS = frozenset({80, 443})
@@ -100,6 +108,46 @@ class FetchedPage:
     content: bytes
     # Кодировка из заголовка Content-Type; None — пусть определит парсер.
     encoding: str | None
+
+
+# --- Исходная причина сетевой ошибки ---------------------------------------
+def _root_cause(exc: BaseException) -> BaseException:
+    """Самое глубокое исключение в цепочке.
+
+    requests заворачивает ошибки в несколько слоёв: ConnectionError ->
+    MaxRetryError (поле reason) -> ProtocolError (в args) ->
+    ConnectionResetError. Пользователю полезен последний слой.
+    """
+    current = exc
+    for _ in range(CAUSE_DEPTH):
+        reason = getattr(current, "reason", None)
+        inner_args = [a for a in current.args if isinstance(a, BaseException)]
+        if isinstance(reason, BaseException):
+            current = reason
+        elif inner_args:
+            current = inner_args[0]
+        elif current.__cause__ is not None:
+            current = current.__cause__
+        else:
+            break
+    return current
+
+
+def _log_cause(stage: str, url: str, exc: BaseException) -> None:
+    """WARNING в лог: класс ошибки и текст её исходной причины.
+
+    Пользователь видит короткое сообщение FetchError, а настоящая причина
+    («Connection was reset» и т. п.) остаётся в логе для разбора.
+    """
+    root = _root_cause(exc)
+    reason = " ".join(f"{type(root).__name__}: {root}".split())[:CAUSE_LIMIT]
+    # В лог — адрес без query: в параметрах могут быть чужие данные.
+    parts = urlsplit(url)
+    short_url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    logger.warning(
+        "загрузка: этап=%s url=%s ошибка=%s причина=%s",
+        stage, short_url, type(exc).__name__, reason,
+    )
 
 
 # --- Проверка URL и адреса ---------------------------------------------------
@@ -173,7 +221,8 @@ def check_url(url: str, resolver: Resolver = _default_resolver) -> str:
             raise InvalidUrlError(f"Неверный URL: некорректное имя {host}.") from None
         try:
             addresses = resolver(ascii_host, port)
-        except (socket.gaierror, UnicodeError):
+        except (socket.gaierror, UnicodeError) as exc:
+            _log_cause("DNS", url, exc)
             raise PageUnavailableError(
                 f"Сайт недоступен: имя {host} не найдено в DNS."
             ) from None
@@ -285,15 +334,18 @@ def fetch_page(
                     stream=True,
                     timeout=(TIMEOUT, TIMEOUT),
                 )
-            except requests.exceptions.SSLError:
+            except requests.exceptions.SSLError as exc:
+                _log_cause("соединение", target, exc)
                 raise PageUnavailableError(
                     "Сайт недоступен: ошибка проверки сертификата HTTPS."
                 ) from None
-            except requests.Timeout:
+            except requests.Timeout as exc:
+                _log_cause("соединение", target, exc)
                 raise PageUnavailableError(
                     f"Сайт недоступен: нет ответа за {TIMEOUT:.0f} с."
                 ) from None
             except requests.RequestException as exc:
+                _log_cause("соединение", target, exc)
                 raise PageUnavailableError(
                     f"Сайт недоступен: ошибка соединения ({type(exc).__name__})."
                 ) from None
@@ -322,6 +374,7 @@ def fetch_page(
                 try:
                     content = _read_limited(response)
                 except requests.RequestException as exc:
+                    _log_cause("чтение", target, exc)
                     raise PageUnavailableError(
                         f"Сайт недоступен: обрыв при чтении ({type(exc).__name__})."
                     ) from None

@@ -50,7 +50,11 @@ MIN_QUOTE_RECOMMENDATIONS = 2
 # --- Схемы -------------------------------------------------------------------
 Priority = Literal["high", "medium", "low"]
 EvidenceKind = Literal["quote", "fact"]
-EvidenceStatus = Literal["подтверждено", "не найдено", "противоречит фактам"]
+# «справочно» — ссылка на факт без правила (links_count и т. п.): факт
+# есть, но сам по себе проблему не доказывает.
+EvidenceStatus = Literal[
+    "подтверждено", "не найдено", "противоречит фактам", "справочно"
+]
 # Имена полей PageFacts. Literal нужен статически (схема для модели и
 # mypy); совпадение с PageFacts проверяет тест.
 FactName = Literal[
@@ -128,8 +132,8 @@ class StructuredLLM(Protocol):
 
 # --- Правила: когда факт означает проблему ---------------------------------
 # Ссылка на факт подтверждена, только если правило вернуло True. Факты без
-# правила (headings, links_count, images_total) — справочные: достаточно,
-# что такой факт есть.
+# правила (headings, links_count, images_total) — справочные: статус
+# «справочно», проблему они не доказывают.
 FACT_PROBLEM_RULES: dict[str, Callable[[PageFacts], bool]] = {
     "title": lambda f: not (f.title or "").strip(),
     "meta_description": lambda f: not (f.meta_description or "").strip(),
@@ -209,6 +213,9 @@ _QUOTES_TABLE = str.maketrans(
     {ch: '"' for ch in "«»“”„‟‹›\"'‘’‚‛`"}
     | {ch: "-" for ch in "‐‑‒–—―−"}
 )
+# Знаки по краям цитаты, которые не учитываются: модель может дописать
+# точку или кавычки (кавычки к этому моменту уже приведены к ").
+QUOTE_EDGE_CHARS = ' .,!?:;…"'
 
 
 def normalize_for_match(text: str) -> str:
@@ -224,9 +231,10 @@ def quote_found(quote: str, sources: list[str]) -> bool:
     """True — цитата (не короче MIN_QUOTE_CHARS) есть в одном из источников.
 
     sources — тексты, которые видела модель: обрезанный текст страницы,
-    title, meta description.
+    title, meta description. Знаки препинания и кавычки по краям цитаты
+    отбрасываются, внутри цитаты — учитываются.
     """
-    normalized = normalize_for_match(quote)
+    normalized = normalize_for_match(quote).strip(QUOTE_EDGE_CHARS)
     if len(normalized) < MIN_QUOTE_CHARS:
         return False
     return any(normalized in normalize_for_match(src) for src in sources)
@@ -244,9 +252,9 @@ def check_evidence(
     if rec.fact_name is None:
         return "не найдено"
     rule = FACT_PROBLEM_RULES.get(rec.fact_name)
-    if rule is None or rule(facts):
-        return "подтверждено"
-    return "противоречит фактам"
+    if rule is None:
+        return "справочно"
+    return "подтверждено" if rule(facts) else "противоречит фактам"
 
 
 # --- Сборка запроса ------------------------------------------------------------
@@ -310,11 +318,12 @@ def run(
     statuses = [r.evidence_status for r in recommendations]
     logger.info(
         "этап=проверка доказательств время=%.2f с подтверждено=%d "
-        "не_найдено=%d противоречит=%d",
+        "не_найдено=%d противоречит=%d справочно=%d",
         time.perf_counter() - started,
         statuses.count("подтверждено"),
         statuses.count("не найдено"),
         statuses.count("противоречит фактам"),
+        statuses.count("справочно"),
     )
     quotes = sum(r.evidence_kind == "quote" for r in recommendations)
     if quotes < MIN_QUOTE_RECOMMENDATIONS:
