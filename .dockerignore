@@ -1,0 +1,29 @@
+# Секреты: никакой .env не попадает в контекст сборки
+.env
+.env.*
+**/.env
+**/.env.*
+# Окружения, кэши, git
+.venv
+venv
+.git
+.gitignore
+.gitattributes
+**/__pycache__
+**/*.pyc
+.mypy_cache
+.pytest_cache
+# Тесты и инструменты разработки
+tests
+requirements-dev.txt
+.vscode
+.idea
+# Фронтенд (собирается и раздаётся отдельно)
+frontend
+# Логи, документы, файлы сборки
+logs
+*.md
+*.log
+Dockerfile
+.dockerignore
+docker-compose.yml

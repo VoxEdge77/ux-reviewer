@@ -1,0 +1,21 @@
+# Бэкенд «UX-рецензент сайта». Запуск из папки урока: docker compose up --build
+services:
+  backend:
+    build:
+      context: .
+      args:
+        # Версия в лог при старте; задаётся переменной окружения APP_VERSION.
+        APP_VERSION: ${APP_VERSION:-dev}
+    image: ux-reviewer-backend
+    # Настройки LLM (ключ, адрес, модель) — только из .env, в образ не входят.
+    env_file: .env
+    # Порт открыт только на этом компьютере.
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
