@@ -51,6 +51,8 @@ DEFAULT_TIMEOUT = 20.0
 RETRY_WAITS = (2, 4)
 # Сколько символов сырого ответа сохранять в исключении.
 RAW_RESPONSE_LIMIT = 500
+# Сколько символов причины ошибки сервиса писать в лог.
+ERROR_REASON_LIMIT = 200
 
 # Тип «любая Pydantic-модель»: chat_structured вернёт экземпляр той же схемы.
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
@@ -85,6 +87,33 @@ def _is_transient(exc: BaseException) -> bool:
     return isinstance(exc, APIStatusError) and exc.status_code >= 500
 
 
+def _error_reason(exc: BaseException) -> str:
+    """Короткая причина ошибки для лога (до ERROR_REASON_LIMIT символов).
+
+    Для ответов 4xx/5xx берём текст из тела ответа сервиса. Формат тела
+    у ProxyAPI заранее неизвестен, поэтому проверяем несколько вариантов:
+    {"error": {"message": ...}}, {"message": ...}, иначе всё тело текстом.
+    """
+    reason: str
+    if isinstance(exc, APIStatusError) and exc.body is not None:
+        body = exc.body
+        if isinstance(body, dict):
+            error = body.get("error")
+            if isinstance(error, dict) and error.get("message"):
+                reason = str(error["message"])
+            elif body.get("message"):
+                reason = str(body["message"])
+            else:
+                reason = str(body)
+        else:
+            reason = str(body)
+    else:
+        # Нет тела (обрыв, таймаут) — короткий текст самой ошибки.
+        reason = str(exc)
+    # Переводы строк в одну строку, чтобы запись лога не разваливалась.
+    return " ".join(reason.split())[:ERROR_REASON_LIMIT]
+
+
 def _require_env(name: str) -> str:
     """Читает обязательную переменную окружения; в ошибке — только имя."""
     value = os.getenv(name, "").strip()
@@ -105,7 +134,9 @@ class LLMClient:
         model: str | None = None,
         timeout: float = DEFAULT_TIMEOUT,
         max_tokens: int | None = None,
+        retry_waits: tuple[float, ...] = RETRY_WAITS,
     ) -> None:
+        """retry_waits — паузы перед повторами, с; тесты передают (0, 0)."""
         # Подхватываем .env из текущей папки (уже заданные переменные не трогаем).
         load_dotenv()
 
@@ -118,6 +149,7 @@ class LLMClient:
         self.model: str = model or _require_env("LLM_MODEL")
         self.timeout: float = timeout
         self.max_tokens: int | None = max_tokens
+        self.retry_waits: tuple[float, ...] = retry_waits
 
         # max_retries=0 — встроенные повторы SDK выключены, повторяет tenacity.
         # timeout — предел одной попытки (одного HTTP-запроса).
@@ -153,13 +185,11 @@ class LLMClient:
         response_format = type_to_response_format_param(schema)
         try:
             completion = self._request(messages, response_format=response_format)
-        except BadRequestError:
-            # Strict-режим мог отвергнуть ключевое слово схемы (minItems и т.п.).
-            # strict не отключаем — сообщаем и пробрасываем ошибку дальше.
+        except BadRequestError as exc:
+            # 400 на structured-запросе: в лог — схема и причина от сервиса.
+            # strict не отключаем, ошибку пробрасываем дальше.
             logger.error(
-                "LLM: 400 на схеме %s — возможно, strict-режим не принял "
-                "ключевое слово схемы; strict не отключён",
-                schema.__name__,
+                "LLM: 400 на схеме %s: %s", schema.__name__, _error_reason(exc)
             )
             raise
         content = self._extract_content(completion)
@@ -195,7 +225,7 @@ class LLMClient:
         # только временные ошибки; после последней — исходное исключение.
         retrying = Retrying(
             stop=stop_after_attempt(MAX_ATTEMPTS),
-            wait=wait_chain(*(wait_fixed(sec) for sec in RETRY_WAITS)),
+            wait=wait_chain(*(wait_fixed(sec) for sec in self.retry_waits)),
             retry=retry_if_exception(_is_transient),
             reraise=True,
         )
@@ -216,15 +246,17 @@ class LLMClient:
                         response_format=response_format,
                     )
                 except Exception as exc:
-                    # Неудачная попытка: класс ошибки, код HTTP, время, будет ли повтор.
+                    # Неудачная попытка: класс ошибки, код HTTP, причина,
+                    # время, будет ли повтор.
                     elapsed = time.perf_counter() - started
                     status = getattr(exc, "status_code", "-")
                     will_retry = _is_transient(exc) and number < MAX_ATTEMPTS
                     logger.warning(
                         "LLM: модель=%s попытка=%d/%d ошибка=%s статус=%s "
-                        "время=%.2f с повтор=%s",
+                        "причина=%s время=%.2f с повтор=%s",
                         self.model, number, MAX_ATTEMPTS, type(exc).__name__,
-                        status, elapsed, "да" if will_retry else "нет",
+                        status, _error_reason(exc), elapsed,
+                        "да" if will_retry else "нет",
                     )
                     raise
 
