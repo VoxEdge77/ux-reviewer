@@ -91,8 +91,9 @@ def _error_reason(exc: BaseException) -> str:
     """Короткая причина ошибки для лога (до ERROR_REASON_LIMIT символов).
 
     Для ответов 4xx/5xx берём текст из тела ответа сервиса. Формат тела
-    у ProxyAPI заранее неизвестен, поэтому проверяем несколько вариантов:
-    {"error": {"message": ...}}, {"message": ...}, иначе всё тело текстом.
+    у разных сервисов разный, поэтому проверяем несколько вариантов:
+    {"error": {"message": ...}}, {"message": ...}, {"detail": ...}
+    (формат ошибок ProxyAPI), иначе всё тело текстом.
     """
     reason: str
     if isinstance(exc, APIStatusError) and exc.body is not None:
@@ -103,6 +104,8 @@ def _error_reason(exc: BaseException) -> str:
                 reason = str(error["message"])
             elif body.get("message"):
                 reason = str(body["message"])
+            elif body.get("detail"):
+                reason = str(body["detail"])
             else:
                 reason = str(body)
         else:

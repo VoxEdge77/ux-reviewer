@@ -243,6 +243,19 @@ class LLMClientTest(unittest.TestCase):
             self.assertNotIn(FAKE_KEY, record)
             self.assertNotIn("секретный", record)
 
+    def test_log_reason_from_detail(self) -> None:
+        # Формат ошибок ProxyAPI: {"detail": "..."}.
+        reason = "Insufficient balance"
+        self.patch_create(
+            [make_status_error(AuthenticationError, 401, {"detail": reason})]
+        )
+
+        with self.assertLogs(level="DEBUG") as logs:
+            with self.assertRaises(AuthenticationError):
+                self.llm.chat_with_system("sys", "user")
+
+        self.assertIn(f"причина={reason}", "\n".join(logs.output))
+
 
 if __name__ == "__main__":
     unittest.main()
