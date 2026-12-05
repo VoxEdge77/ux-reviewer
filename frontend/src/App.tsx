@@ -1,122 +1,102 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
-import './App.css'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ReviewError, reviewSite } from './api.ts'
+import { AnalysisProgress } from './components/AnalysisProgress.tsx'
+import { ErrorAlert } from './components/ErrorAlert.tsx'
+import { ReportView } from './components/ReportView.tsx'
+import { SearchForm } from './components/SearchForm.tsx'
+import { ThemeToggle } from './components/ThemeToggle.tsx'
+import type { UXReport } from './types.ts'
+import { normalizeUrl } from './url.ts'
 
-function App() {
-  const [count, setCount] = useState(0)
+// Состояние экрана: ожидание ввода → анализ → результат или ошибка
+type ViewState =
+  | { phase: 'idle' }
+  | { phase: 'loading'; url: string; startedAt: number }
+  | { phase: 'done'; report: UXReport }
+  | { phase: 'error'; url: string; error: ReviewError }
+
+export default function App() {
+  const [view, setView] = useState<ViewState>({ phase: 'idle' })
+  const [inputError, setInputError] = useState<string | null>(null)
+  // Контроллер текущего запроса — для кнопки «Отменить»
+  const controllerRef = useRef<AbortController | null>(null)
+
+  // Уходим со страницы — прерываем незаконченный запрос
+  useEffect(() => () => controllerRef.current?.abort(), [])
+
+  const busy = view.phase === 'loading'
+
+  const start = useCallback(async (url: string) => {
+    if (controllerRef.current) return // анализ уже идёт: второй запрос не отправляем
+    const controller = new AbortController()
+    controllerRef.current = controller
+    setView({ phase: 'loading', url, startedAt: Date.now() })
+
+    try {
+      const report = await reviewSite(url, { signal: controller.signal })
+      setView({ phase: 'done', report })
+    } catch (e: unknown) {
+      const error =
+        e instanceof ReviewError
+          ? e
+          : new ReviewError('network', 'Что-то пошло не так, попробуйте ещё раз', { retryable: true })
+      setView({ phase: 'error', url, error })
+    } finally {
+      controllerRef.current = null
+    }
+  }, [])
+
+  const handleSubmit = (rawUrl: string): void => {
+    const check = normalizeUrl(rawUrl)
+    if (!check.ok) {
+      setInputError(check.message)
+      return
+    }
+    setInputError(null)
+    void start(check.url)
+  }
+
+  const handleCancel = (): void => controllerRef.current?.abort()
 
   return (
     <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.tsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
+      <ThemeToggle />
+      <main className="mx-auto flex min-h-dvh w-full max-w-4xl flex-col px-4 pb-16 sm:px-6">
+        <header
+          className={`flex flex-col items-center text-center transition-all duration-500 ${
+            view.phase === 'idle' ? 'pt-[18vh] sm:pt-[24vh]' : 'pt-16 sm:pt-20'
+          }`}
         >
-          Count is {count}
-        </button>
-      </section>
+          <p className="mb-3 rounded-full bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-600 dark:bg-indigo-500/10 dark:text-indigo-400">
+            UX-рецензент
+          </p>
+          <h1 className="text-3xl font-semibold tracking-tight text-balance sm:text-5xl">
+            Насколько удобен ваш сайт?
+          </h1>
+          <p className="mt-4 max-w-xl text-zinc-600 text-pretty dark:text-zinc-400">
+            Вставьте адрес страницы — получите итог, сильные и слабые стороны и пять рекомендаций с
+            проверкой доказательств.
+          </p>
+          <div className="mt-8 w-full max-w-2xl">
+            <SearchForm
+              busy={busy}
+              inputError={inputError}
+              onSubmit={handleSubmit}
+              onInputChange={() => setInputError(null)}
+            />
+          </div>
+        </header>
 
-      <div className="ticks"></div>
-
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
+        <div className="mt-12">
+          {view.phase === 'loading' && (
+            <AnalysisProgress url={view.url} startedAt={view.startedAt} onCancel={handleCancel} />
+          )}
+          {view.phase === 'error' && (
+            <ErrorAlert error={view.error} onRetry={() => void start(view.url)} />
+          )}
+          {view.phase === 'done' && <ReportView report={view.report} />}
         </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <div className="ticks"></div>
-      <section id="spacer"></section>
+      </main>
     </>
   )
 }
-
-export default App
