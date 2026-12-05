@@ -1,0 +1,69 @@
+# Продакшн-запуск «UX-рецензента сайта» на VPS (за Caddy).
+# Запуск на сервере из папки с этим файлом и .env:
+#   docker compose -f docker-compose.prod.yml up -d
+# Caddy ходит к контейнерам по имени через сеть ux_net: /api/* -> ux-backend:8000,
+# остальное -> ux-frontend:8080. Порты наружу не публикуются.
+# Сеть ux_net создаётся заранее (external), подсеть 172.30.0.0/24.
+
+services:
+  backend:
+    image: ghcr.io/voxedge77/ux-reviewer-backend:latest
+    container_name: ux-backend
+    # Настройки LLM (ключ, адрес, модель) — только из .env на сервере
+    env_file: .env
+    networks:
+      ux_net:
+        ipv4_address: 172.30.0.10
+    restart: unless-stopped
+    # Защита: файловая система только для чтения, без привилегий ядра
+    read_only: true
+    tmpfs:
+      # Временные файлы библиотек Python; в коде записи на диск нет
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    # uvicorn — один процесс, но с пулом потоков (до 40 для синхронных обработчиков FastAPI)
+    pids_limit: 128
+    # Проверка здоровья задана в Dockerfile бэкенда (/api/health)
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  frontend:
+    image: ghcr.io/voxedge77/ux-reviewer-frontend:latest
+    container_name: ux-frontend
+    networks:
+      - ux_net
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      # nginx-unprivileged пишет только в /tmp: pid-файл и *_temp_path (проверено в nginx.conf образа)
+      - /tmp:size=8m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    # master + 2 worker nginx + процессы проверки здоровья
+    pids_limit: 32
+    healthcheck:
+      # wget есть в образе (busybox); /healthz описан в frontend/nginx.conf
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  ux_net:
+    external: true

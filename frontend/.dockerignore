@@ -1,0 +1,16 @@
+# Зависимости и сборка: в образе ставятся и собираются заново
+node_modules
+dist
+coverage
+# Секреты: никакой .env не попадает в контекст сборки
+.env
+.env.*
+**/.env
+**/.env.*
+# Логи и настройки редакторов
+*.log
+.vscode
+.idea
+# Файлы самого Docker
+Dockerfile
+.dockerignore
