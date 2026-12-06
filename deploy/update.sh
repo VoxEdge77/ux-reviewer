@@ -26,8 +26,15 @@ WAIT_STEP=3
 # Строка в syslog: log [приоритет] текст. Приоритет по умолчанию info
 log() { logger -t "$TAG" -p user.info -- "$*"; }
 log_err() { logger -t "$TAG" -p user.err -- "$*"; }
-# Вывод чужих команд (pull, up) — построчно в syslog как ошибки
+# Вывод чужих команд (docker tag) — построчно в syslog как ошибки
 pipe_err() { logger -t "$TAG" -p user.err; }
+# Сохранённый вывод команды (pull, up) — построчно в syslog как ошибки; пустой вывод не пишем
+log_out() {
+  local line
+  if [ -n "$1" ]; then
+    while IFS= read -r line; do log_err "$line"; done <<< "$1"
+  fi
+}
 
 # ID образа по тегу (пусто, если образа нет локально)
 image_id() { docker image inspect --format '{{.Id}}' "$1" 2> /dev/null || true; }
@@ -66,7 +73,12 @@ wait_healthy() {
 # --pull never: ничего не скачивать, использовать локальные образы
 up_and_wait() {
   STATE="docker compose up не удался"
-  docker compose up -d --pull never 2>&1 | pipe_err || return 1
+  # Вывод сохраняем: при успехе в журнал ничего не пишем, при неудаче — построчно как ошибки
+  local out
+  if ! out=$(docker compose up -d --pull never 2>&1); then
+    log_out "$out"
+    return 1
+  fi
   wait_healthy
 }
 
@@ -98,7 +110,8 @@ for c in "${CONTAINERS[@]}"; do
 done
 
 # 2. Скачать образы; при ошибке контейнеры не трогаем
-if ! docker compose pull -q 2>&1 | pipe_err; then
+if ! out=$(docker compose pull -q 2>&1); then
+  log_out "$out"
   log_err "ОШИБКА: pull не удался, контейнеры работают на прежних версиях"
   exit 1
 fi
