@@ -17,7 +17,7 @@ import logging
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 
 from openai import APIError
@@ -46,6 +46,18 @@ DELIMITER_RE = re.compile(r"<<<\s*PAGE_DATA_(?:START|END)\s*>>>", re.IGNORECASE)
 MIN_QUOTE_CHARS = 3
 # Сколько рекомендаций с цитатой просим у модели (из 5).
 MIN_QUOTE_RECOMMENDATIONS = 2
+# Язык отчёта. Доля кириллицы считается среди букв (цифры и знаки не в счёт).
+# Общая доля по всем текстам модели ниже порога — отчёт не на русском.
+# Русский отчёт с терминами (viewport, alt, H1) даёт 85–95 %, английский — около 0.
+MIN_CYRILLIC_SHARE = 0.6
+# Проверка каждого поля отдельно: в поле не меньше FIELD_MIN_LETTERS букв
+# и доля кириллицы ниже FIELD_MIN_CYRILLIC_SHARE — отчёт не прошёл, даже если
+# общая доля в норме (русские summary и плюсы не должны прикрывать английские
+# рекомендации). Короткие поля не проверяются: в них терминов может быть много.
+FIELD_MIN_LETTERS = 30
+FIELD_MIN_CYRILLIC_SHARE = 0.3
+# Сколько раз просим модель (первый запрос + один повторный с уточнением).
+MAX_LANGUAGE_ATTEMPTS = 2
 
 # --- Схемы -------------------------------------------------------------------
 Priority = Literal["high", "medium", "low"]
@@ -122,6 +134,14 @@ class UXReport(BaseModel):
     facts: PageFacts
 
 
+class ReportLanguageError(LLMResponseError):
+    """Отчёт модели не на русском и после повторного запроса.
+
+    Подкласс LLMResponseError: CLI обрабатывает его как плохой ответ модели,
+    а API отвечает 502 с собственным кодом.
+    """
+
+
 class StructuredLLM(Protocol):
     """Всё, что агенту нужно от LLM-клиента (тесты подставляют заглушку)."""
 
@@ -179,7 +199,10 @@ SYSTEM_PROMPT = f"""\
 в его конце.
 
 Требования к ответу:
-- весь текст ответа — на русском языке;
+- весь текст ответа — на русском языке, даже если страница на другом: \
+summary, strengths, weaknesses, problem и suggestion пиши только по-русски \
+(английские термины вроде viewport, alt, H1 внутри русских фраз допустимы);
+- исключение — quote: цитата копируется дословно и остаётся на языке страницы;
 - summary — 2–4 предложения об общем впечатлении;
 - strengths и weaknesses — от 2 до 5 пунктов каждый, конкретно;
 - recommendations — ровно 5, от важной к менее важной; priority — high, \
@@ -192,6 +215,13 @@ title или meta description, 3–150 символов, скопированн�
 действительно показывает проблему по правилам выше; quote=null;
 - не меньше {MIN_QUOTE_RECOMMENDATIONS} из 5 рекомендаций — с цитатой \
 (evidence_kind="quote"): разбирай тексты, заголовки и призывы страницы.
+"""
+
+# Уточнение к повторному запросу: добавляется после блока данных сайта.
+REPAIR_SUFFIX = """
+Предыдущий ответ был не на русском языке. Повтори отчёт: ответ на русском — \
+summary, strengths, weaknesses, problem и suggestion. Поле quote оставь \
+дословным, на языке страницы.
 """
 
 USER_PROMPT_TEMPLATE = """\
@@ -270,6 +300,73 @@ def build_user_prompt(url: str, parsed: ParsedPage) -> tuple[str, str]:
     return prompt, text
 
 
+# --- Проверка языка ------------------------------------------------------------
+_CYRILLIC_RE = re.compile("[А-Яа-яЁё]")
+
+
+def letter_counts(text: str) -> tuple[int, int]:
+    """(кириллических букв, всех букв) в тексте."""
+    letters = sum(ch.isalpha() for ch in text)
+    return len(_CYRILLIC_RE.findall(text)), letters
+
+
+def cyrillic_share(texts: Sequence[str]) -> float:
+    """Доля кириллицы среди букв всех текстов; нет букв — 1.0 (проверять нечего)."""
+    counts = [letter_counts(t) for t in texts]
+    letters = sum(c[1] for c in counts)
+    if letters == 0:
+        return 1.0
+    return sum(c[0] for c in counts) / letters
+
+
+def model_texts(draft: ReportDraft) -> list[str]:
+    """Тексты, которые пишет модель. quote и fact_name не входят: цитата
+    дословна и на языке страницы, имя факта — идентификатор."""
+    texts = [draft.summary, *draft.strengths, *draft.weaknesses]
+    for rec in draft.recommendations:
+        texts += [rec.problem, rec.suggestion]
+    return texts
+
+
+def language_ok(texts: Sequence[str]) -> tuple[bool, float]:
+    """(прошла ли проверка, общая доля кириллицы).
+
+    Не прошла, если общая доля ниже MIN_CYRILLIC_SHARE или есть длинное поле
+    (от FIELD_MIN_LETTERS букв) с долей ниже FIELD_MIN_CYRILLIC_SHARE.
+    """
+    total = cyrillic_share(texts)
+    if total < MIN_CYRILLIC_SHARE:
+        return False, total
+    for text in texts:
+        cyrillic, letters = letter_counts(text)
+        long_field = letters >= FIELD_MIN_LETTERS
+        if long_field and cyrillic / letters < FIELD_MIN_CYRILLIC_SHARE:
+            return False, total
+    return True, total
+
+
+def request_draft(client: StructuredLLM, user_prompt: str) -> ReportDraft:
+    """Ответ модели на русском: при неудаче один повторный запрос с уточнением.
+
+    В лог — только номер попытки и доля кириллицы, без текстов.
+    """
+    for attempt in range(1, MAX_LANGUAGE_ATTEMPTS + 1):
+        prompt = user_prompt if attempt == 1 else user_prompt + REPAIR_SUFFIX
+        draft = client.chat_structured(SYSTEM_PROMPT, prompt, ReportDraft)
+        ok, share = language_ok(model_texts(draft))
+        logger.log(
+            logging.INFO if ok else logging.WARNING,
+            "этап=язык попытка=%d/%d доля_кириллицы=%.2f %s",
+            attempt, MAX_LANGUAGE_ATTEMPTS, share, "ок" if ok else "не прошла",
+        )
+        if ok:
+            return draft
+    raise ReportLanguageError(
+        "Отчёт модели не на русском языке после повторного запроса "
+        f"(доля кириллицы {share:.2f})."
+    )
+
+
 # --- Агент ---------------------------------------------------------------------
 def run(
     url: str,
@@ -298,7 +395,7 @@ def run(
 
     started = time.perf_counter()
     user_prompt, sent_text = build_user_prompt(page.final_url, parsed)
-    draft = client.chat_structured(SYSTEM_PROMPT, user_prompt, ReportDraft)
+    draft = request_draft(client, user_prompt)
     logger.info("этап=LLM время=%.2f с", time.perf_counter() - started)
 
     # Сверяем с тем, что видела модель: обрезанный текст, title, description.

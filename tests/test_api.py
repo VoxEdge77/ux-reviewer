@@ -18,9 +18,11 @@ from openai import (
 )
 
 import api
-from agent import Recommendation, UXReport
+import agent
+from agent import Recommendation, ReportLanguageError, UXReport
 from openai_module import LLMConfigError, LLMResponseError
 from page_fetcher import (
+    FetchedPage,
     ForbiddenAddressError,
     InvalidUrlError,
     NotHtmlError,
@@ -108,6 +110,12 @@ ERROR_CASES: list[tuple[str, BaseException, int, str]] = [
         502,
         "llm_bad_response",
     ),
+    (
+        "отчёт не на русском",
+        ReportLanguageError("секретный сырой ответ", "raw"),
+        502,
+        "llm_wrong_language",
+    ),
     ("таймаут LLM", APITimeoutError(request=llm_request()), 503, "llm_unavailable"),
     (
         "обрыв соединения LLM",
@@ -188,6 +196,48 @@ class ReviewErrorsTest(ApiTestCase):
                 self.assertEqual(set(body), {"error", "detail"})
                 self.assertEqual(body["error"], code)
                 self.assertTrue(body["detail"])
+
+    def test_two_english_answers_give_502(self) -> None:
+        """Настоящий agent.run с заглушкой LLM: два английских ответа -> 502."""
+        english = {
+            "summary": "The page is a simple tea shop landing with a short text.",
+            "strengths": ["The offer is clear and short for new visitors"] * 2,
+            "weaknesses": ["The delivery terms are hidden below the first screen"] * 2,
+            "recommendations": [
+                {
+                    "problem": "The visitor cannot quickly find the key action",
+                    "suggestion": "Add a clear call to action above the fold",
+                    "priority": "high",
+                    "evidence_kind": "fact",
+                    "quote": None,
+                    "fact_name": "has_viewport",
+                }
+            ]
+            * 5,
+        }
+        calls: list[str] = []
+
+        class EnglishLLM:
+            def chat_structured(self, system_prompt: str, user_prompt: str, schema: Any) -> Any:
+                calls.append(user_prompt)
+                return schema.model_validate(english)
+
+        def fetcher(url: str) -> FetchedPage:
+            return FetchedPage(
+                url=url, final_url=url, content=b"<html><body>Tea</body></html>",
+                encoding="utf-8",
+            )
+
+        self.run_mock.side_effect = lambda url, llm: agent.run(
+            url, llm=EnglishLLM(), fetcher=fetcher
+        )
+        with self.assertLogs("api", "INFO"):
+            response = self.post_review({"url": PAGE_URL})
+        self.assertEqual(response.status_code, 502)
+        body = response.json()
+        self.assertEqual(set(body), {"error", "detail"})
+        self.assertEqual(body["error"], "llm_wrong_language")
+        self.assertEqual(len(calls), 2)
 
     def test_fetch_error_detail_is_shown(self) -> None:
         self.run_mock.side_effect = NotHtmlError("Это не HTML-страница: тип image/png.")

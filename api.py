@@ -33,7 +33,7 @@ from openai import (
 )
 from pydantic import BaseModel, Field
 
-from agent import StructuredLLM, UXReport, run
+from agent import ReportLanguageError, StructuredLLM, UXReport, run
 from openai_module import LLMClient, LLMConfigError, LLMResponseError
 from page_fetcher import (
     FetchError,
@@ -64,6 +64,9 @@ REVIEW_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_REVIEWS)
 BUSY_TEXT = "Сервис занят, повторите позже"
 LLM_BAD_RESPONSE_TEXT = (
     "Модель вернула некорректный ответ. Повторите запрос позже."
+)
+LLM_WRONG_LANGUAGE_TEXT = (
+    "Модель написала отчёт не на русском языке. Повторите запрос позже."
 )
 LLM_UNAVAILABLE_TEXT = "Сервис анализа временно недоступен, повторите позже."
 INTERNAL_TEXT = "Внутренняя ошибка сервера. Повторите запрос позже."
@@ -144,6 +147,10 @@ def classify_error(exc: Exception) -> tuple[int, str, str]:
     if isinstance(exc, FetchError):
         # PageUnavailableError и любые будущие ошибки загрузки.
         return 502, "page_unavailable", str(exc)
+    # Отчёт не на русском даже после повторного запроса (подкласс LLMResponseError,
+    # поэтому проверяется раньше него).
+    if isinstance(exc, ReportLanguageError):
+        return 502, "llm_wrong_language", LLM_WRONG_LANGUAGE_TEXT
     # Ответ модели не прошёл проверку: в тексте может быть сырой ответ.
     if isinstance(exc, LLMResponseError):
         return 502, "llm_bad_response", LLM_BAD_RESPONSE_TEXT

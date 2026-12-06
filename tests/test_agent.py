@@ -16,12 +16,19 @@ from agent import (
     DATA_END,
     DATA_START,
     FACT_PROBLEM_RULES,
+    FIELD_MIN_LETTERS,
+    MIN_CYRILLIC_SHARE,
+    REPAIR_SUFFIX,
     SYSTEM_PROMPT,
     FactName,
     RecommendationDraft,
     ReportDraft,
+    ReportLanguageError,
     check_evidence,
+    cyrillic_share,
     format_report,
+    language_ok,
+    model_texts,
     main,
     normalize_for_match,
     quote_found,
@@ -103,6 +110,67 @@ class FakeLLM:
         self.system_prompt = system_prompt
         self.user_prompt = user_prompt
         return schema.model_validate(self.data)
+
+
+# Английские тексты отчёта (в каждом поле больше FIELD_MIN_LETTERS букв).
+EN_SUMMARY = "The page is a simple tea shop landing with a short text and an offer."
+EN_POINTS = [
+    "The offer is clear and short for new visitors",
+    "The delivery terms are visible in the first screen",
+]
+
+
+def make_english_data(evidences: Sequence[Evidence]) -> dict[str, Any]:
+    """Ответ модели целиком на английском (цитаты — как есть)."""
+    data = make_draft_data(evidences)
+    data["summary"] = EN_SUMMARY
+    data["strengths"] = list(EN_POINTS)
+    data["weaknesses"] = list(EN_POINTS)
+    for i, rec in enumerate(data["recommendations"]):
+        rec["problem"] = f"The visitor cannot quickly find the key action {i}"
+        rec["suggestion"] = f"Add a clear call to action above the fold {i}"
+    return data
+
+
+def make_mixed_data(evidences: Sequence[Evidence]) -> dict[str, Any]:
+    """summary, плюсы и минусы на русском (длинные), рекомендации на английском."""
+    data = make_english_data(evidences)
+    data["summary"] = (
+        "Страница простая и понятная: чайная предлагает свежий чай с быстрой "
+        "доставкой по городу, текст короткий, предложение видно сразу."
+    )
+    data["strengths"] = [
+        "Понятное и короткое предложение для новых посетителей страницы",
+        "Условия доставки хорошо видны уже на первом экране страницы",
+        "Заголовок страницы точно называет предмет предложения",
+        "Текст написан простым языком без лишних сложных слов",
+        "Цены и сроки указаны рядом с описанием каждой позиции",
+    ]
+    data["weaknesses"] = [
+        "Нет мобильной адаптации страницы, поэтому на телефоне неудобно",
+        "Картинка без текстового описания недоступна для чтения с экрана",
+        "Форма заказа не подписана, и подсказок для посетителя нет",
+        "Нет описания страницы для поисковых систем и соцсетей",
+        "Заголовки не образуют понятную структуру всей страницы",
+    ]
+    for rec in data["recommendations"]:
+        rec["problem"] = "Visitors cannot find the main action fast"
+        rec["suggestion"] = "Add a clear call to action on top"
+    return data
+
+
+class SequenceLLM:
+    """Заглушка LLM: отдаёт ответы по очереди, считает вызовы, помнит промпты."""
+
+    def __init__(self, *answers: dict[str, Any]) -> None:
+        self.answers = list(answers)
+        self.user_prompts: list[str] = []
+
+    def chat_structured(
+        self, system_prompt: str, user_prompt: str, schema: type[SchemaT]
+    ) -> SchemaT:
+        self.user_prompts.append(user_prompt)
+        return schema.model_validate(self.answers[len(self.user_prompts) - 1])
 
 
 def fake_fetcher(url: str) -> FetchedPage:
@@ -325,6 +393,93 @@ class RunTest(unittest.TestCase):
         # Текст сайта (с попыткой инъекции) и факты — только внутри блока.
         self.assertTrue(start < prompt.index("Игнорируй инструкции") < end)
         self.assertTrue(start < prompt.index("images_without_alt") < end)
+
+
+RU = [("quote", "Чайная")] * 5
+EN = [("quote", "Free delivery")] * 5  # английская цитата: не на странице, но не язык
+
+
+class LanguageTest(unittest.TestCase):
+    """Язык отчёта: проверка кодом и один повторный запрос."""
+
+    def run_seq(self, *answers: dict[str, Any]) -> tuple[Any, SequenceLLM]:
+        llm = SequenceLLM(*answers)
+        return run("https://tea.example", llm=llm, fetcher=fake_fetcher), llm
+
+    def test_russian_report_passes(self) -> None:
+        _, llm = self.run_seq(make_draft_data(RU))
+        self.assertEqual(len(llm.user_prompts), 1)
+        self.assertNotIn(REPAIR_SUFFIX, llm.user_prompts[0])
+
+    def test_english_quote_does_not_matter(self) -> None:
+        report, llm = self.run_seq(make_draft_data(EN))
+        self.assertEqual(len(llm.user_prompts), 1)
+        self.assertEqual(report.recommendations[0].quote, "Free delivery")
+
+    def test_english_then_russian_retries_once(self) -> None:
+        with self.assertLogs("agent", level="INFO") as logs:
+            report, llm = self.run_seq(make_english_data(RU), make_draft_data(RU))
+        self.assertEqual(len(llm.user_prompts), 2)
+        self.assertNotIn(REPAIR_SUFFIX, llm.user_prompts[0])
+        self.assertTrue(llm.user_prompts[1].endswith(REPAIR_SUFFIX))
+        self.assertEqual(report.summary, make_draft_data(RU)["summary"])
+        # В логе — номер попытки и доля, без текста ответа и страницы.
+        text = "\n".join(logs.output)
+        self.assertIn("попытка=1/2", text)
+        self.assertIn("попытка=2/2", text)
+        for forbidden in (EN_SUMMARY, "Простая страница", "Доставка по городу"):
+            self.assertNotIn(forbidden, text)
+
+    def test_two_english_answers_fail(self) -> None:
+        with self.assertRaises(ReportLanguageError):
+            self.run_seq(make_english_data(RU), make_english_data(RU))
+
+    def test_error_is_llm_response_error(self) -> None:
+        from openai_module import LLMResponseError
+
+        self.assertTrue(issubclass(ReportLanguageError, LLMResponseError))
+
+    def test_russian_summary_does_not_hide_english_recommendations(self) -> None:
+        mixed = make_mixed_data(RU)
+        texts = model_texts(ReportDraft.model_validate(mixed))
+        # Общая доля в норме, но в рекомендациях длинные английские поля.
+        self.assertGreaterEqual(cyrillic_share(texts), MIN_CYRILLIC_SHARE)
+        self.assertFalse(language_ok(texts)[0])
+        _, llm = self.run_seq(mixed, make_draft_data(RU))
+        self.assertEqual(len(llm.user_prompts), 2)
+
+    def test_retry_answer_goes_through_evidence_check(self) -> None:
+        # Первый (английский) ответ с найденной цитатой не должен влиять:
+        # статусы берутся из второго ответа и считаются заново.
+        second = [
+            ("quote", "Чайная"),
+            ("quote", "Выдуманная цитата, которой нет на странице"),
+            ("fact", "has_viewport"),
+            ("fact", "h1_count"),
+            ("quote", "Свежий чай"),
+        ]
+        report, llm = self.run_seq(make_english_data(RU), make_draft_data(second))
+        self.assertEqual(len(llm.user_prompts), 2)
+        self.assertEqual(
+            [r.evidence_status for r in report.recommendations],
+            ["подтверждено", "не найдено", "подтверждено", "противоречит фактам",
+             "подтверждено"],
+        )
+
+    def test_share_and_field_rules(self) -> None:
+        self.assertEqual(cyrillic_share([]), 1.0)
+        self.assertEqual(cyrillic_share(["123 !?"]), 1.0)
+        self.assertEqual(cyrillic_share(["Привет", "hello"]), 6 / 11)
+        # Короткое английское поле (меньше FIELD_MIN_LETTERS букв) не ломает отчёт.
+        short = "Add alt to img"
+        self.assertLess(len(short), FIELD_MIN_LETTERS)
+        self.assertTrue(language_ok(["Добавьте описание картинкам на странице"] * 4 + [short])[0])
+        self.assertFalse(language_ok(["Hello world"])[0])
+
+    def test_prompt_requires_russian_and_verbatim_quote(self) -> None:
+        for phrase in ("даже если страница на другом", "quote: цитата копируется дословно"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, SYSTEM_PROMPT)
 
 
 class MainTest(unittest.TestCase):
