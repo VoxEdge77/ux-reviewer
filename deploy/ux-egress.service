@@ -1,0 +1,15 @@
+# Применяет правила изоляции backend UX-рецензента после запуска Docker
+# и заново при каждом перезапуске Docker (VCd03, 06.12.26).
+[Unit]
+Description=UX-reviewer: egress isolation for ux-backend
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/root/apps/ux-reviewer/ux-egress.sh apply
+
+[Install]
+WantedBy=multi-user.target
